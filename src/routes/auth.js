@@ -2,19 +2,13 @@
 const express      = require('express');
 const bcrypt       = require('bcryptjs');
 const jwt          = require('jsonwebtoken');
-const { randomInt } = require('crypto');
 const pool         = require('../config/db');
-const { sendVerificationEmail } = require('../services/email');
 const authMiddleware = require('../middleware/auth');
 const { jwtOnly }   = require('../middleware/auth');
 
 const router = express.Router();
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-function generateOTP() {
-  return String(randomInt(100000, 1000000));
-}
 
 function signToken(user, locationIds) {
   return jwt.sign(
@@ -25,7 +19,7 @@ function signToken(user, locationIds) {
 }
 
 // ── POST /api/auth/register ───────────────────────────────────────────────────
-// Create an unverified user and email a 6-digit OTP.
+// Create the account directly — no email verification step.
 
 router.post('/register', async (req, res) => {
   const { name, nic, email, password } = req.body;
@@ -44,120 +38,24 @@ router.post('/register', async (req, res) => {
   }
 
   try {
-    // Check if account already exists
     const { rows: existing } = await pool.query(
-      `SELECT id, email_verified FROM users WHERE email = $1 OR nic = $2 LIMIT 1`,
+      `SELECT id FROM users WHERE email = $1 OR nic = $2 LIMIT 1`,
       [email.toLowerCase(), nic]
     );
-
-    const code    = generateOTP();
-    const expires = new Date(Date.now() + 15 * 60 * 1000);
-
     if (existing.length > 0) {
-      if (existing[0].email_verified) {
-        return res.status(409).json({ error: 'An account with this email or NIC already exists.' });
-      }
-      // Unverified account — update details and refresh OTP
-      const password_hash = await bcrypt.hash(password, 10);
-      await pool.query(
-        `UPDATE users
-         SET name = $1, password_hash = $2,
-             verification_code = $3, verification_expires = $4
-         WHERE id = $5`,
-        [name.trim(), password_hash, code, expires, existing[0].id]
-      );
-      await sendVerificationEmail(email.toLowerCase(), code);
-      return res.status(201).json({ message: 'Verification code sent. Please check your inbox.' });
+      return res.status(409).json({ error: 'An account with this email or NIC already exists.' });
     }
 
-    // Brand new account — create unverified and send OTP
     const password_hash = await bcrypt.hash(password, 10);
     await pool.query(
-      `INSERT INTO users (name, nic, email, password_hash, email_verified, verification_code, verification_expires)
-       VALUES ($1, $2, $3, $4, false, $5, $6)`,
-      [name.trim(), nic.trim(), email.toLowerCase(), password_hash, code, expires]
+      `INSERT INTO users (name, nic, email, password_hash) VALUES ($1, $2, $3, $4)`,
+      [name.trim(), nic.trim(), email.toLowerCase(), password_hash]
     );
 
-    await sendVerificationEmail(email.toLowerCase(), code);
-    return res.status(201).json({ message: 'Verification code sent. Please check your inbox.' });
+    return res.status(201).json({ message: 'Account created. Please select your locations.' });
   } catch (err) {
     console.error('POST /api/auth/register:', err.message);
     return res.status(500).json({ error: 'Registration failed. Please try again.' });
-  }
-});
-
-// ── POST /api/auth/verify-email ───────────────────────────────────────────────
-// Validate the OTP and mark the account as verified.
-
-router.post('/verify-email', async (req, res) => {
-  const { email, code } = req.body;
-  if (!email || !code) {
-    return res.status(422).json({ error: 'email and code are required.' });
-  }
-
-  try {
-    const { rows } = await pool.query(
-      `SELECT id, verification_code, verification_expires, email_verified
-       FROM users WHERE email = $1`,
-      [email.toLowerCase()]
-    );
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Account not found.' });
-    }
-
-    const user = rows[0];
-    if (user.email_verified) {
-      return res.status(409).json({ error: 'Email is already verified.' });
-    }
-    if (user.verification_code !== code) {
-      return res.status(400).json({ error: 'Incorrect verification code.' });
-    }
-    if (new Date() > new Date(user.verification_expires)) {
-      return res.status(400).json({ error: 'Verification code has expired. Please register again to get a new code.' });
-    }
-
-    await pool.query(
-      `UPDATE users
-       SET email_verified = true, verification_code = NULL, verification_expires = NULL
-       WHERE id = $1`,
-      [user.id]
-    );
-
-    return res.json({ message: 'Email verified successfully. Please select your locations.' });
-  } catch (err) {
-    console.error('POST /api/auth/verify-email:', err.message);
-    return res.status(500).json({ error: 'Verification failed. Please try again.' });
-  }
-});
-
-// ── POST /api/auth/resend-code ────────────────────────────────────────────────
-// Resend OTP for an unverified account.
-
-router.post('/resend-code', async (req, res) => {
-  const { email } = req.body;
-  if (!email) return res.status(422).json({ error: 'email is required.' });
-
-  try {
-    const { rows } = await pool.query(
-      `SELECT id, email_verified FROM users WHERE email = $1`,
-      [email.toLowerCase()]
-    );
-    if (rows.length === 0) return res.status(404).json({ error: 'Account not found.' });
-    if (rows[0].email_verified) return res.status(409).json({ error: 'Email is already verified.' });
-
-    const code    = generateOTP();
-    const expires = new Date(Date.now() + 15 * 60 * 1000);
-
-    await pool.query(
-      `UPDATE users SET verification_code = $1, verification_expires = $2 WHERE id = $3`,
-      [code, expires, rows[0].id]
-    );
-
-    await sendVerificationEmail(email, code);
-    return res.json({ message: 'New verification code sent.' });
-  } catch (err) {
-    console.error('POST /api/auth/resend-code:', err.message);
-    return res.status(500).json({ error: 'Failed to resend code.' });
   }
 });
 
@@ -188,15 +86,12 @@ router.post('/complete-registration', async (req, res) => {
 
   try {
     const { rows } = await pool.query(
-      `SELECT id, name, nic, email, email_verified FROM users WHERE email = $1`,
+      `SELECT id, name, nic, email FROM users WHERE email = $1`,
       [email.toLowerCase()]
     );
     if (rows.length === 0) return res.status(404).json({ error: 'Account not found.' });
 
     const user = rows[0];
-    if (!user.email_verified) {
-      return res.status(403).json({ error: 'Email must be verified before completing registration.' });
-    }
 
     // Validate location IDs exist
     const { rows: validLocs } = await pool.query(
@@ -240,7 +135,7 @@ router.post('/login', async (req, res) => {
 
   try {
     const { rows } = await pool.query(
-      `SELECT id, name, nic, email, password_hash, email_verified
+      `SELECT id, name, nic, email, password_hash
        FROM users
        WHERE email = $1 OR nic = $1`,
       [identifier.toLowerCase()]
@@ -253,13 +148,6 @@ router.post('/login', async (req, res) => {
     const match = await bcrypt.compare(password, user.password_hash);
     if (!match) {
       return res.status(401).json({ error: 'Invalid credentials.' });
-    }
-    if (!user.email_verified) {
-      return res.status(403).json({
-        error: 'Please verify your email before logging in.',
-        unverified: true,
-        email: user.email,
-      });
     }
 
     // Fetch full location objects in one query — returned in the login response
